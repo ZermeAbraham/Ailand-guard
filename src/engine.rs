@@ -10,7 +10,7 @@ use windows::Win32::Foundation::HANDLE;
 use crate::config::GuardConfig;
 use crate::glog;
 use crate::helpers::is_ignored_child_helper;
-use crate::ipc::{publish_event, IpcEvent};
+use crate::ipc::{publish_event, publish_ram_alert, IpcEvent};
 use crate::paths::ResolvedPaths;
 use crate::process::{
     close_smooth_gracefully, find_pids_by_name, has_process, is_pid_alive, scan_idle_processes,
@@ -167,6 +167,7 @@ pub fn run_watchdog(
                 );
 
                 let known_pids: HashSet<u32> = snap.iter().map(|e| e.pid).collect();
+                telemetry.reset_for_session();
                 glog!(
                     "PreLaunch -> InGame: {exe_orig} (pid={pid}) in {} ms",
                     t0.elapsed().as_millis()
@@ -215,7 +216,17 @@ pub fn run_watchdog(
                                     }
                                     sess.epic_closed = true;
                                 }
-                                let _ = telemetry.on_ingame_tick(elapsed);
+                                if let Some(sug) = telemetry.on_ingame_tick(elapsed, &sess.exe_lower, sess.pid) {
+                                    publish_ram_alert(
+                                        &paths.state_json,
+                                        &sess.exe_orig,
+                                        sug.ram_pct,
+                                        &sug.exe,
+                                        sug.ram_mb,
+                                        !sess.closed_smooth,
+                                        sess.closed_smooth,
+                                    );
+                                }
                             }
                             WaitStatus::Exited | WaitStatus::Error => {
                                 sess.exited_at = Some(Instant::now());
@@ -270,7 +281,17 @@ pub fn run_watchdog(
                                 }
                                 sess.epic_closed = true;
                             }
-                            let _ = telemetry.on_ingame_tick(elapsed);
+                            if let Some(sug) = telemetry.on_ingame_tick(elapsed, &sess.exe_lower, sess.pid) {
+                                publish_ram_alert(
+                                    &paths.state_json,
+                                    &sess.exe_orig,
+                                    sug.ram_pct,
+                                    &sug.exe,
+                                    sug.ram_mb,
+                                    !sess.closed_smooth,
+                                    sess.closed_smooth,
+                                );
+                            }
                         }
                     }
                     PidOpenResult::Exited => {

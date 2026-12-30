@@ -85,13 +85,15 @@ impl SuspendRule {
 pub struct TelemetryConfig {
     pub enabled: bool,
     pub tick_secs: u64,
+    pub ram_threshold_pct: u32,
 }
 
 impl Default for TelemetryConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             tick_secs: 6,
+            ram_threshold_pct: 85,
         }
     }
 }
@@ -396,6 +398,9 @@ pub fn parse_profiles_toml(raw: &str) -> GuardConfig {
             "telemetry" => match key {
                 "enabled" => if let Some(b) = parse_toml_bool(val) { cfg.telemetry.enabled = b; },
                 "tick_secs" => if let Some(n) = parse_toml_u64(val) { cfg.telemetry.tick_secs = n.max(2); },
+                "ram_threshold_pct" => if let Some(n) = parse_toml_u64(val) {
+                    cfg.telemetry.ram_threshold_pct = (n.clamp(50, 99)) as u32;
+                },
                 _ => {}
             },
             _ => {}

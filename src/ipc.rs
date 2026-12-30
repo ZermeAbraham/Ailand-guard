@@ -38,6 +38,7 @@ pub enum IpcEvent {
     GameLaunch = 1,
     GameExit = 2,
     SmoothState = 3,
+    RamAlert = 4,
 }
 
 impl IpcEvent {
@@ -46,6 +47,7 @@ impl IpcEvent {
             Self::GameLaunch => "game_launch",
             Self::GameExit => "game_exit",
             Self::SmoothState => "smooth_state",
+            Self::RamAlert => "ram_alert",
         }
     }
 }
@@ -167,6 +169,79 @@ pub fn publish_event(
     seq
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn format_ram_alert_json(
+    seq: u64,
+    pid: u32,
+    boot_id: u64,
+    timestamp_ms: u64,
+    game_exe: &str,
+    ram_pct: u32,
+    suggest_exe: &str,
+    suggest_ram_mb: u64,
+    smooth_running: bool,
+    smooth_closed_by_guard: bool,
+) -> String {
+    format!(
+        r#"{{"seq":{},"pid":{},"boot_id":{},"timestamp_ms":{},"event":"ram_alert","exe":"{}","smooth_running":{},"smooth_closed_by_guard":{},"in_game":true,"ram_pct":{},"suggest_exe":"{}","suggest_ram_mb":{}}}"#,
+        seq,
+        pid,
+        boot_id,
+        timestamp_ms,
+        json_escape(game_exe),
+        smooth_running,
+        smooth_closed_by_guard,
+        ram_pct.min(100),
+        json_escape(suggest_exe),
+        suggest_ram_mb
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn publish_ram_alert(
+    state_json_path: &Path,
+    game_exe: &str,
+    ram_pct: u32,
+    suggest_exe: &str,
+    suggest_ram_mb: u64,
+    smooth_running: bool,
+    smooth_closed_by_guard: bool,
+) -> u64 {
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let json = format_ram_alert_json(
+        seq,
+        std::process::id(),
+        guard_boot_id(),
+        unix_now_ms(),
+        game_exe,
+        ram_pct,
+        suggest_exe,
+        suggest_ram_mb,
+        smooth_running,
+        smooth_closed_by_guard,
+    );
+    if let Err(err) = write_atomic(state_json_path, &json) {
+        glog!("IPC write ram_alert failed: {err}");
+    }
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(w!("AilandNativeWindow"), PCWSTR::null()) {
+            if !hwnd.0.is_null() {
+                let msg = ailand_guard_msg();
+                if msg != 0 {
+                    let _ = PostMessageW(
+                        Some(hwnd),
+                        msg,
+                        WPARAM(IpcEvent::RamAlert as usize),
+                        LPARAM(seq as isize),
+                    );
+                }
+            }
+        }
+    }
+    glog!("IPC seq={seq} event=ram_alert game={game_exe} ram={ram_pct}% suggest={suggest_exe} ({suggest_ram_mb} MB)");
+    seq
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,6 +252,11 @@ mod tests {
         assert_eq!(
             s,
             r#"{"seq":7,"pid":4242,"boot_id":999,"timestamp_ms":1700000000000,"event":"game_launch","exe":"cs2.exe","smooth_running":false,"smooth_closed_by_guard":true,"in_game":true,"discord_hook":true}"#
+        );
+        let r = format_ram_alert_json(8, 4242, 999, 1_700_000_000_100, "cs2.exe", 89, "chrome.exe", 1420, false, true);
+        assert_eq!(
+            r,
+            r#"{"seq":8,"pid":4242,"boot_id":999,"timestamp_ms":1700000000100,"event":"ram_alert","exe":"cs2.exe","smooth_running":false,"smooth_closed_by_guard":true,"in_game":true,"ram_pct":89,"suggest_exe":"chrome.exe","suggest_ram_mb":1420}"#
         );
     }
 }
