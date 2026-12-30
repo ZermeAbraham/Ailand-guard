@@ -1,0 +1,6 @@
+Id: AilandSessionImporter_7e3b9f10-4c6a-4f1a-9a8d-2c6b4d90e1a2
+Name: Ailand Guard Session Importer
+Author: Ailand
+Version: 1.0.0
+Module: AilandSessionImporter.psm1
+Type: Script
