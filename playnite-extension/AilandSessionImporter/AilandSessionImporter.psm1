@@ -76,7 +76,9 @@ function Find-MatchingGame {
         }
     }
 
-    # Pass 2: recursive InstallDirectory scan up to depth 4 (covers Steam URL actions like cs2.exe).
+    # Pass 2: recursive InstallDirectory scan up to depth 4; require a UNIQUE match so generic
+    # executable names (game.exe, launcher.exe) never misattribute playtime.
+    $dirMatches = @()
     foreach ($g in $Games) {
         $dir = [string]$g.InstallDirectory
         if ([string]::IsNullOrWhiteSpace($dir)) {
@@ -85,15 +87,18 @@ function Find-MatchingGame {
         $cacheKey = "$($dir.ToLowerInvariant())|$ExeLower"
         if ($DirCache.ContainsKey($cacheKey)) {
             if ($DirCache[$cacheKey]) {
-                return $g
+                $dirMatches += $g
             }
             continue
         }
         $hit = Find-ExeInDir -Dir $dir -ExeLower $ExeLower -Depth 0 -MaxDepth 4
         $DirCache[$cacheKey] = $hit
         if ($hit) {
-            return $g
+            $dirMatches += $g
         }
+    }
+    if ($dirMatches.Count -eq 1) {
+        return $dirMatches[0]
     }
 
     # Pass 3: unique normalized name match (exe stem vs Game.Name).
@@ -146,9 +151,8 @@ function Import-AilandGuardSessions {
     $queueDir = Split-Path -Parent $QueuePath
     if (-not $queueDir) { $queueDir = $guardDir }
 
-    # Atomically claim the live queue by renaming it before reading so new sessions appended
-    # by ailand-guard during DB matching are never truncated or lost. Also recover any
-    # leftover sessions_processing_*.jsonl files from an interrupted run.
+    # Atomically claim the live queue AND previously unmatched sessions so games added to
+    # Playnite later automatically import their queued playtime without permanent loss.
     $processingFiles = New-Object System.Collections.Generic.List[string]
     if (Test-Path -LiteralPath $queueDir -PathType Container) {
         $leftovers = Get-ChildItem -LiteralPath $queueDir -Filter 'sessions_processing_*.jsonl' -File -ErrorAction SilentlyContinue | Sort-Object Name
@@ -156,10 +160,25 @@ function Import-AilandGuardSessions {
             $processingFiles.Add($lf.FullName)
         }
     }
+    $stamp = [System.DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    if (Test-Path -LiteralPath $UnmatchedPath -PathType Leaf) {
+        $uItem = Get-Item -LiteralPath $UnmatchedPath -ErrorAction SilentlyContinue
+        if ($uItem -and $uItem.Length -gt 0) {
+            $uClaimed = Join-Path $queueDir "sessions_processing_unmatched_${stamp}_${PID}.jsonl"
+            for ($try = 0; $try -lt 5; $try++) {
+                try {
+                    [System.IO.File]::Move($UnmatchedPath, $uClaimed)
+                    $processingFiles.Add($uClaimed)
+                    break
+                } catch {
+                    Start-Sleep -Milliseconds 60
+                }
+            }
+        }
+    }
     if (Test-Path -LiteralPath $QueuePath -PathType Leaf) {
         $qItem = Get-Item -LiteralPath $QueuePath -ErrorAction SilentlyContinue
         if ($qItem -and $qItem.Length -gt 0) {
-            $stamp = [System.DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
             $claimed = Join-Path $queueDir "sessions_processing_${stamp}_${PID}.jsonl"
             for ($try = 0; $try -lt 5; $try++) {
                 try {
@@ -220,6 +239,7 @@ function Import-AilandGuardSessions {
     $dirCache = @{}
     $importedLines = New-Object System.Collections.Generic.List[string]
     $unmatchedLines = New-Object System.Collections.Generic.List[string]
+    $unmatchedKeys = New-Object 'System.Collections.Generic.HashSet[string]'
 
     $buf = $Api.Database.BufferedUpdate()
     try {
@@ -252,8 +272,12 @@ function Import-AilandGuardSessions {
 
             $game = Find-MatchingGame -Games $games -ExeLower $exeLower -DirCache $dirCache
             if (-not $game) {
-                $result.Unmatched += 1
-                $unmatchedLines.Add($line)
+                if ($startedUnix -le 0 -or $unmatchedKeys.Add($dedupKey)) {
+                    $result.Unmatched += 1
+                    $unmatchedLines.Add($line)
+                } else {
+                    $result.Skipped += 1
+                }
                 continue
             }
 
@@ -309,7 +333,12 @@ function Import-AilandGuardSessions {
         if ($unmDir -and -not (Test-Path -LiteralPath $unmDir)) {
             New-Item -ItemType Directory -Path $unmDir -Force | Out-Null
         }
-        Add-Content -LiteralPath $UnmatchedPath -Value $unmatchedLines -Encoding UTF8
+        $unmTmp = "$UnmatchedPath.tmp"
+        Set-Content -LiteralPath $unmTmp -Value $unmatchedLines -Encoding UTF8
+        if (Test-Path -LiteralPath $UnmatchedPath) {
+            Remove-Item -LiteralPath $UnmatchedPath -Force -ErrorAction SilentlyContinue
+        }
+        [System.IO.File]::Move($unmTmp, $UnmatchedPath)
     }
 
     foreach ($pf in $processingFiles) {

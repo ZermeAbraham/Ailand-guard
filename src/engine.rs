@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{GameProfile, GuardConfig};
 use crate::glog;
+use crate::helpers::is_ignored_child_helper;
 use crate::ipc::{publish_event, IpcEvent};
 use crate::paths::ResolvedPaths;
 use crate::process::{
@@ -20,14 +21,6 @@ use crate::throttle::{restore_steam_webhelpers, throttle_steam_webhelpers};
 
 const IN_GAME_WAIT_MS: u32 = 3_000;
 const STUB_POLL_MS: u64 = 500;
-const IGNORED_CHILD_HELPERS: &[&str] = &[
-    "conhost.exe",
-    "werfault.exe",
-    "crashpad_handler.exe",
-    "steamwebhelper.exe",
-    "steamerrorreporter.exe",
-    "steamerrorreporter64.exe",
-];
 
 struct ActiveSession {
     exe_orig: String,
@@ -108,6 +101,7 @@ fn finalize_and_restore(
         smooth_up_after,
         false,
         false,
+        sess.profile.discord_hook,
     );
 
     if sess.throttled_steam {
@@ -150,6 +144,7 @@ pub fn run_watchdog(
     let mut telemetry = TelemetryHook::new(cfg.telemetry.clone(), cfg.suspend_rules.clone());
     let mut state = State::Idle;
     let mut last_smooth_running: Option<bool> = None;
+    let mut pending_steam_shutdown: Option<Instant> = None;
 
     while !stop.load(Ordering::Relaxed) {
         state = match state {
@@ -165,9 +160,13 @@ pub fn run_watchdog(
                         smooth_up,
                         false,
                         false,
+                        false,
                     );
                 }
                 if let Some(hit) = snap.iter().find(|e| watched.contains(&e.exe_lower)) {
+                    if pending_steam_shutdown.take().is_some() {
+                        glog!("Cancelled pending Steam shutdown (new game started)");
+                    }
                     glog!("Idle -> PreLaunch: {} (pid={})", hit.exe_orig, hit.pid);
                     State::PreLaunch {
                         exe_orig: hit.exe_orig.clone(),
@@ -175,7 +174,23 @@ pub fn run_watchdog(
                         pid: hit.pid,
                     }
                 } else {
-                    if !sleep_interruptible(Duration::from_millis(cfg.poll_interval_ms), &stop) {
+                    if pending_steam_shutdown.is_some_and(|dl| Instant::now() >= dl) {
+                        pending_steam_shutdown = None;
+                        if let Some(ref steam_exe) = paths.steam_exe {
+                            if !stop.load(Ordering::Relaxed) {
+                                let _ = spawn_detached(steam_exe, &["-shutdown"]);
+                                glog!("Executed delayed Steam shutdown");
+                            }
+                        }
+                    }
+                    let sleep_ms = match pending_steam_shutdown {
+                        Some(dl) => dl
+                            .saturating_duration_since(Instant::now())
+                            .as_millis()
+                            .clamp(100, cfg.poll_interval_ms as u128) as u64,
+                        None => cfg.poll_interval_ms,
+                    };
+                    if !sleep_interruptible(Duration::from_millis(sleep_ms), &stop) {
                         break;
                     }
                     State::Idle
@@ -238,16 +253,16 @@ pub fn run_watchdog(
                 };
                 last_smooth_running = Some(smooth_running_now);
 
-                if !closed_ailand {
-                    publish_event(
-                        &paths.state_json,
-                        IpcEvent::GameLaunch,
-                        &exe_orig,
-                        smooth_running_now,
-                        closed_smooth,
-                        true,
-                    );
-                }
+                // Always publish GameLaunch so state.json stays accurate even if Ailand UI restarts.
+                publish_event(
+                    &paths.state_json,
+                    IpcEvent::GameLaunch,
+                    &exe_orig,
+                    smooth_running_now,
+                    closed_smooth,
+                    true,
+                    profile.discord_hook,
+                );
 
                 let known_pids: HashSet<u32> = snap.iter().map(|e| e.pid).collect();
                 glog!(
@@ -387,7 +402,7 @@ pub fn run_watchdog(
                     if let Some(child) = snap.iter().find(|e| {
                         e.parent_pid == sess.pid
                             && !sess.known_pids.contains(&e.pid)
-                            && !IGNORED_CHILD_HELPERS.contains(&e.exe_lower.as_str())
+                            && !is_ignored_child_helper(&e.exe_lower)
                     }) {
                         replacement = Some((child.pid, child.exe_orig.clone(), child.exe_lower.clone()));
                         break;
@@ -420,17 +435,10 @@ pub fn run_watchdog(
             State::CooldownAndRestore(sess) => {
                 finalize_and_restore(&sess, &paths, &cfg, &stop, &mut last_smooth_running, false);
 
-                if sess.profile.close_steam_on_exit {
-                    if let Some(steam_exe) = paths.steam_exe.clone() {
-                        let delay = cfg.steam_shutdown_delay_secs;
-                        let _ = std::thread::Builder::new()
-                            .name("guard-steam-exit".into())
-                            .spawn(move || {
-                                std::thread::sleep(Duration::from_secs(delay));
-                                let _ = spawn_detached(&steam_exe, &["-shutdown"]);
-                            });
-                        glog!("Scheduled Steam shutdown in {delay}s");
-                    }
+                if sess.profile.close_steam_on_exit && paths.steam_exe.is_some() {
+                    let delay = cfg.steam_shutdown_delay_secs;
+                    pending_steam_shutdown = Some(Instant::now() + Duration::from_secs(delay));
+                    glog!("Scheduled cancellable Steam shutdown in {delay}s");
                 }
                 glog!("CooldownAndRestore -> Idle");
                 if once {

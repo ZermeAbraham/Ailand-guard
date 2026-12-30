@@ -2,6 +2,7 @@
 
 mod config;
 mod engine;
+mod helpers;
 mod ipc;
 mod log;
 mod paths;

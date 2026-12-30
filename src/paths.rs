@@ -181,6 +181,14 @@ fn detect_steam_exe() -> Option<PathBuf> {
     None
 }
 
+fn parse_app_semver(name: &str) -> Vec<u64> {
+    name.strip_prefix("app-")
+        .unwrap_or(name)
+        .split('.')
+        .map(|s| s.parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
 fn detect_discord_exe() -> Option<PathBuf> {
     let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
     for (dir, exe) in [
@@ -202,7 +210,11 @@ fn detect_discord_exe() -> Option<PathBuf> {
                     && p.join(exe).is_file()
             })
             .collect();
-        dirs.sort();
+        dirs.sort_by(|a, b| {
+            let na = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let nb = b.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            parse_app_semver(na).cmp(&parse_app_semver(nb)).then_with(|| na.cmp(nb))
+        });
         if let Some(best) = dirs.pop() {
             return Some(best.join(exe));
         }
@@ -232,5 +244,16 @@ pub fn resolve_paths(cfg: &PathsConfig, custom_config: Option<&Path>) -> Resolve
         sessions_queue,
         state_json,
         profiles_toml,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sorts_discord_app_dirs_by_semver() {
+        assert!(parse_app_semver("app-1.0.10000") > parse_app_semver("app-1.0.9999"));
+        assert!(parse_app_semver("app-1.1.0") > parse_app_semver("app-1.0.9999"));
     }
 }
