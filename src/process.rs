@@ -1,6 +1,7 @@
 //! Anti-cheat-safe Win32 process helpers (`ToolHelp32`, `PROCESS_SYNCHRONIZE` only,
 //! `WM_CLOSE`, `smooth.exe --quit` with `--restore` fallback, detached `CREATE_NO_WINDOW` spawns).
 
+use std::collections::HashSet;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -13,7 +14,10 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, SetProcessWorkingSetSize, WaitForMultipleObjects,
+    WaitForSingleObject, PROCESS_SYNCHRONIZE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
 };
@@ -30,9 +34,16 @@ pub struct ProcEntry {
     pub exe_orig: String,
 }
 
+pub struct IdleScanHit {
+    pub pid: u32,
+    pub exe_orig: String,
+    pub exe_lower: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitStatus {
     Exited,
+    Stopped,
     Timeout,
     Error,
 }
@@ -71,6 +82,92 @@ impl SyncHandle {
             WaitStatus::Error
         }
     }
+
+    pub fn wait_with_stop(&self, stop_ev: HANDLE, ms: u32) -> WaitStatus {
+        let handles = [self.0, stop_ev];
+        let res = unsafe { WaitForMultipleObjects(&handles, false, ms) };
+        if res == WAIT_OBJECT_0 {
+            WaitStatus::Exited
+        } else if res.0 == WAIT_OBJECT_0.0 + 1 {
+            WaitStatus::Stopped
+        } else if res == WAIT_TIMEOUT {
+            WaitStatus::Timeout
+        } else {
+            WaitStatus::Error
+        }
+    }
+}
+
+/// Trims unused pages from our working set (safe no-op if OS declines).
+pub fn trim_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+/// Zero-allocation idle process scan: compares UTF-16 exe names on the stack and only
+/// allocates `String` when a watched game actually matches.
+pub fn scan_idle_processes(watched_lower: &HashSet<String>) -> (bool, Option<IdleScanHit>) {
+    let mut smooth_up = false;
+    let mut hit: Option<IdleScanHit> = None;
+    let mut lower_buf = [0u8; 260];
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return (false, None);
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let slice = &entry.szExeFile[..len];
+                if len <= lower_buf.len() && slice.iter().all(|&c| c < 0x80) {
+                    for (dst, &src) in lower_buf[..len].iter_mut().zip(slice.iter()) {
+                        *dst = (src as u8).to_ascii_lowercase();
+                    }
+                    if let Ok(lower) = std::str::from_utf8(&lower_buf[..len]) {
+                        if !smooth_up && lower == "smooth.exe" {
+                            smooth_up = true;
+                        }
+                        if hit.is_none() && watched_lower.contains(lower) {
+                            hit = Some(IdleScanHit {
+                                pid: entry.th32ProcessID,
+                                exe_orig: String::from_utf16_lossy(slice),
+                                exe_lower: lower.to_string(),
+                            });
+                        }
+                    }
+                } else {
+                    let exe_orig = String::from_utf16_lossy(slice);
+                    let exe_lower = exe_orig.to_ascii_lowercase();
+                    if !smooth_up && exe_lower == "smooth.exe" {
+                        smooth_up = true;
+                    }
+                    if hit.is_none() && watched_lower.contains(&exe_lower) {
+                        hit = Some(IdleScanHit {
+                            pid: entry.th32ProcessID,
+                            exe_orig,
+                            exe_lower,
+                        });
+                    }
+                }
+                if smooth_up && hit.is_some() {
+                    break;
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    (smooth_up, hit)
 }
 
 impl Drop for SyncHandle {

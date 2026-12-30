@@ -3,112 +3,27 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::config::{GameProfile, GuardConfig};
+use windows::Win32::Foundation::HANDLE;
+
+use crate::config::GuardConfig;
 use crate::glog;
 use crate::helpers::is_ignored_child_helper;
 use crate::ipc::{publish_event, IpcEvent};
 use crate::paths::ResolvedPaths;
 use crate::process::{
-    close_smooth_gracefully, find_pids_by_name, has_process, is_pid_alive, send_wm_close_to_pids,
-    snapshot_processes, spawn_detached, PidOpenResult, SyncHandle, WaitStatus,
+    close_smooth_gracefully, find_pids_by_name, has_process, is_pid_alive, scan_idle_processes,
+    send_wm_close_to_pids, snapshot_processes, spawn_detached, trim_working_set, PidOpenResult,
+    SyncHandle, WaitStatus,
 };
-use crate::sessions::{append_session_ndjson, unix_now_secs, SessionRecord};
+use crate::restore::{finalize_and_restore, sleep_interruptible, ActiveSession};
+use crate::sessions::unix_now_secs;
 use crate::telemetry::TelemetryHook;
-use crate::throttle::{restore_steam_webhelpers, throttle_steam_webhelpers};
+use crate::throttle::throttle_steam_webhelpers;
 
 const IN_GAME_WAIT_MS: u32 = 3_000;
 const STUB_POLL_MS: u64 = 500;
-
-struct ActiveSession {
-    exe_orig: String,
-    exe_lower: String,
-    pid: u32,
-    profile: GameProfile,
-    started_at: Instant,
-    exited_at: Option<Instant>,
-    started_unix: u64,
-    closed_smooth: bool,
-    closed_ailand: bool,
-    throttled_steam: bool,
-    epic_closed: bool,
-    known_pids: HashSet<u32>,
-}
-
-fn finalize_and_restore(
-    sess: &ActiveSession,
-    paths: &ResolvedPaths,
-    cfg: &GuardConfig,
-    stop: &AtomicBool,
-    last_smooth_running: &mut Option<bool>,
-    is_shutdown: bool,
-) {
-    let ended_unix = unix_now_secs();
-    let end_inst = sess.exited_at.unwrap_or_else(Instant::now);
-    let duration_secs = end_inst.saturating_duration_since(sess.started_at).as_secs();
-    if duration_secs >= cfg.min_session_secs {
-        let rec = SessionRecord {
-            exe: sess.exe_orig.clone(),
-            started_unix: sess.started_unix,
-            ended_unix,
-            duration_secs,
-        };
-        if let Err(err) = append_session_ndjson(&paths.sessions_queue, &rec) {
-            glog!("Failed to append session NDJSON: {err}");
-        } else {
-            glog!("Queued session: {} ({duration_secs}s)", sess.exe_orig);
-        }
-    } else {
-        glog!(
-            "Skipped short session: {} ({duration_secs}s < {}s)",
-            sess.exe_orig,
-            cfg.min_session_secs
-        );
-    }
-
-    if !is_shutdown && cfg.cooldown_debounce_ms > 0 {
-        let _ = sleep_interruptible(Duration::from_millis(cfg.cooldown_debounce_ms), stop);
-    }
-
-    let snap_after = snapshot_processes();
-    let mut smooth_up_after = has_process(&snap_after, "smooth.exe");
-    if sess.closed_smooth && !smooth_up_after {
-        if let Some(ref exe) = paths.smooth_exe {
-            if spawn_detached(exe, &[]) {
-                smooth_up_after = true;
-                glog!("Relaunched smooth.exe");
-            }
-        }
-    }
-    if sess.closed_ailand {
-        if let Some(ref exe) = paths.ailand_ui_exe {
-            if spawn_detached(exe, &[]) {
-                glog!("Relaunched ailand.exe");
-                if !is_shutdown {
-                    let _ = sleep_interruptible(Duration::from_millis(450), stop);
-                }
-            }
-        }
-    }
-
-    *last_smooth_running = Some(smooth_up_after);
-    publish_event(
-        &paths.state_json,
-        IpcEvent::GameExit,
-        &sess.exe_orig,
-        smooth_up_after,
-        false,
-        false,
-        sess.profile.discord_hook,
-    );
-
-    if sess.throttled_steam {
-        let n = restore_steam_webhelpers(&snap_after);
-        glog!("Restored {n} steamwebhelper.exe process(es)");
-    }
-}
 
 enum State {
     Idle,
@@ -118,25 +33,14 @@ enum State {
     CooldownAndRestore(ActiveSession),
 }
 
-fn sleep_interruptible(total: Duration, stop: &AtomicBool) -> bool {
-    let end = Instant::now() + total;
-    while Instant::now() < end {
-        if stop.load(Ordering::Relaxed) {
-            return false;
-        }
-        let rem = end.saturating_duration_since(Instant::now());
-        std::thread::sleep(rem.min(Duration::from_millis(150)));
-    }
-    !stop.load(Ordering::Relaxed)
-}
-
 pub fn run_watchdog(
     cfg: GuardConfig,
     paths: ResolvedPaths,
-    stop: Arc<AtomicBool>,
+    stop: &AtomicBool,
+    stop_ev: HANDLE,
     once: bool,
 ) {
-    let watched = cfg.all_watched_lower();
+    let watched: HashSet<String> = cfg.all_watched_lower().into_iter().collect();
     glog!("Watching {} exe(s): {:?}", watched.len(), watched);
     glog!("State JSON: {}", paths.state_json.display());
     glog!("Sessions queue: {}", paths.sessions_queue.display());
@@ -146,11 +50,12 @@ pub fn run_watchdog(
     let mut last_smooth_running: Option<bool> = None;
     let mut pending_steam_shutdown: Option<Instant> = None;
 
+    trim_working_set();
+
     while !stop.load(Ordering::Relaxed) {
         state = match state {
             State::Idle => {
-                let snap = snapshot_processes();
-                let smooth_up = has_process(&snap, "smooth.exe");
+                let (smooth_up, hit) = scan_idle_processes(&watched);
                 if last_smooth_running != Some(smooth_up) {
                     last_smooth_running = Some(smooth_up);
                     publish_event(
@@ -163,14 +68,14 @@ pub fn run_watchdog(
                         false,
                     );
                 }
-                if let Some(hit) = snap.iter().find(|e| watched.contains(&e.exe_lower)) {
+                if let Some(hit) = hit {
                     if pending_steam_shutdown.take().is_some() {
                         glog!("Cancelled pending Steam shutdown (new game started)");
                     }
                     glog!("Idle -> PreLaunch: {} (pid={})", hit.exe_orig, hit.pid);
                     State::PreLaunch {
-                        exe_orig: hit.exe_orig.clone(),
-                        exe_lower: hit.exe_lower.clone(),
+                        exe_orig: hit.exe_orig,
+                        exe_lower: hit.exe_lower,
                         pid: hit.pid,
                     }
                 } else {
@@ -190,7 +95,7 @@ pub fn run_watchdog(
                             .clamp(100, cfg.poll_interval_ms as u128) as u64,
                         None => cfg.poll_interval_ms,
                     };
-                    if !sleep_interruptible(Duration::from_millis(sleep_ms), &stop) {
+                    if !sleep_interruptible(Duration::from_millis(sleep_ms), stop, stop_ev) {
                         break;
                     }
                     State::Idle
@@ -202,14 +107,12 @@ pub fn run_watchdog(
                 let profile = cfg.profile_for(&exe_lower);
                 let started_unix = unix_now_secs();
 
-                // Step 1 (only brief blocking call, max 1.5 s): clean Smooth shutdown via `--quit`.
                 let closed_smooth = if profile.close_smooth {
                     close_smooth_gracefully(paths.smooth_exe.as_deref(), 1500)
                 } else {
                     false
                 };
 
-                // Step 2 (non-blocking): Playnite, optional Ailand UI, Steam WebHelper EcoQoS, IPC.
                 let snap = snapshot_processes();
                 if profile.close_playnite {
                     let mut p_pids = find_pids_by_name(&snap, "playnite.desktopapp.exe");
@@ -253,7 +156,6 @@ pub fn run_watchdog(
                 };
                 last_smooth_running = Some(smooth_running_now);
 
-                // Always publish GameLaunch so state.json stays accurate even if Ailand UI restarts.
                 publish_event(
                     &paths.state_json,
                     IpcEvent::GameLaunch,
@@ -290,10 +192,14 @@ pub fn run_watchdog(
                 match SyncHandle::open_checked(sess.pid) {
                     PidOpenResult::Handle(h) => loop {
                         if stop.load(Ordering::Relaxed) {
-                            finalize_and_restore(&sess, &paths, &cfg, &stop, &mut last_smooth_running, true);
+                            finalize_and_restore(&sess, &paths, &cfg, stop, stop_ev, &mut last_smooth_running, true);
                             return;
                         }
-                        match h.wait_ms(IN_GAME_WAIT_MS) {
+                        match h.wait_with_stop(stop_ev, IN_GAME_WAIT_MS) {
+                            WaitStatus::Stopped => {
+                                finalize_and_restore(&sess, &paths, &cfg, stop, stop_ev, &mut last_smooth_running, true);
+                                return;
+                            }
                             WaitStatus::Timeout => {
                                 let elapsed = sess.started_at.elapsed().as_secs();
                                 if !sess.epic_closed
@@ -331,10 +237,9 @@ pub fn run_watchdog(
                         }
                     },
                     PidOpenResult::AccessDenied => {
-                        // Protected by kernel anti-cheat or elevated: track safely via ToolHelp32 snapshot.
                         loop {
-                            if !sleep_interruptible(Duration::from_millis(IN_GAME_WAIT_MS as u64), &stop) {
-                                finalize_and_restore(&sess, &paths, &cfg, &stop, &mut last_smooth_running, true);
+                            if !sleep_interruptible(Duration::from_millis(IN_GAME_WAIT_MS as u64), stop, stop_ev) {
+                                finalize_and_restore(&sess, &paths, &cfg, stop, stop_ev, &mut last_smooth_running, true);
                                 return;
                             }
                             let snap = snapshot_processes();
@@ -380,8 +285,8 @@ pub fn run_watchdog(
                                 State::CooldownAndRestore(sess)
                             }
                         } else {
-                            if !sleep_interruptible(Duration::from_millis(IN_GAME_WAIT_MS as u64), &stop) {
-                                finalize_and_restore(&sess, &paths, &cfg, &stop, &mut last_smooth_running, true);
+                            if !sleep_interruptible(Duration::from_millis(IN_GAME_WAIT_MS as u64), stop, stop_ev) {
+                                finalize_and_restore(&sess, &paths, &cfg, stop, stop_ev, &mut last_smooth_running, true);
                                 break;
                             }
                             State::InGame(sess)
@@ -394,8 +299,8 @@ pub fn run_watchdog(
                 let deadline = Instant::now() + Duration::from_secs(cfg.stub_window_secs);
                 let mut replacement = None;
                 while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
-                    if !sleep_interruptible(Duration::from_millis(STUB_POLL_MS), &stop) {
-                        finalize_and_restore(&sess, &paths, &cfg, &stop, &mut last_smooth_running, true);
+                    if !sleep_interruptible(Duration::from_millis(STUB_POLL_MS), stop, stop_ev) {
+                        finalize_and_restore(&sess, &paths, &cfg, stop, stop_ev, &mut last_smooth_running, true);
                         return;
                     }
                     let snap = snapshot_processes();
@@ -433,7 +338,7 @@ pub fn run_watchdog(
             }
 
             State::CooldownAndRestore(sess) => {
-                finalize_and_restore(&sess, &paths, &cfg, &stop, &mut last_smooth_running, false);
+                finalize_and_restore(&sess, &paths, &cfg, stop, stop_ev, &mut last_smooth_running, false);
 
                 if sess.profile.close_steam_on_exit && paths.steam_exe.is_some() {
                     let delay = cfg.steam_shutdown_delay_secs;
@@ -441,6 +346,7 @@ pub fn run_watchdog(
                     glog!("Scheduled cancellable Steam shutdown in {delay}s");
                 }
                 glog!("CooldownAndRestore -> Idle");
+                trim_working_set();
                 if once {
                     break;
                 }

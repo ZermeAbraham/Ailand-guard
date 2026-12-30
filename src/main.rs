@@ -7,6 +7,7 @@ mod ipc;
 mod log;
 mod paths;
 mod process;
+mod restore;
 mod sessions;
 mod telemetry;
 mod throttle;
@@ -14,20 +15,26 @@ mod throttle;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::core::{w, BOOL};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Console::{
     AttachConsole, SetConsoleCtrlHandler, ATTACH_PARENT_PROCESS,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static STOP_EVENT_RAW: AtomicIsize = AtomicIsize::new(0);
 
 unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> BOOL {
-    STOP_REQUESTED.store(true, Ordering::Relaxed);
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+    let raw = STOP_EVENT_RAW.load(Ordering::Acquire);
+    if raw != 0 {
+        unsafe {
+            let _ = SetEvent(HANDLE(raw as *mut _));
+        }
+    }
     BOOL(1)
 }
 
@@ -113,22 +120,22 @@ fn main() {
         return;
     }
 
+    let stop_ev = unsafe { CreateEventW(None, true, false, w!("Local\\AilandGuardStopEvent")).ok() };
+    if let Some(ev) = stop_ev {
+        STOP_EVENT_RAW.store(ev.0 as isize, Ordering::Release);
+    }
+
     unsafe {
         let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
     }
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_bridge = Arc::clone(&stop);
-    let _ = std::thread::Builder::new()
-        .name("guard-sig".into())
-        .spawn(move || {
-            while !STOP_REQUESTED.load(Ordering::Relaxed) {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            }
-            stop_bridge.store(true, Ordering::Relaxed);
-        });
-
-    engine::run_watchdog(cfg, resolved, stop, once);
+    if let Some(ev) = stop_ev {
+        engine::run_watchdog(cfg, resolved, &STOP_REQUESTED, ev, once);
+        STOP_EVENT_RAW.store(0, Ordering::Release);
+        unsafe { let _ = CloseHandle(ev); }
+    } else {
+        glog!("Failed to create stop event");
+    }
 
     unsafe {
         let _ = CloseHandle(mutex);
