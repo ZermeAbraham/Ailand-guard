@@ -13,7 +13,7 @@ use crate::ipc::{publish_event, IpcEvent};
 use crate::paths::ResolvedPaths;
 use crate::process::{has_process, snapshot_processes, spawn_detached};
 use crate::sessions::{append_session_ndjson, unix_now_secs, SessionRecord};
-use crate::throttle::restore_steam_webhelpers;
+use crate::throttle::BackgroundThrottler;
 
 pub(crate) struct ActiveSession {
     pub exe_orig: String,
@@ -25,7 +25,6 @@ pub(crate) struct ActiveSession {
     pub started_unix: u64,
     pub closed_smooth: bool,
     pub closed_ailand: bool,
-    pub throttled_steam: bool,
     pub epic_closed: bool,
     pub known_pids: HashSet<u32>,
 }
@@ -43,6 +42,7 @@ pub(crate) fn finalize_and_restore(
     sess: &ActiveSession,
     paths: &ResolvedPaths,
     cfg: &GuardConfig,
+    throttler: &mut BackgroundThrottler,
     stop: &AtomicBool,
     stop_ev: HANDLE,
     last_smooth_running: &mut Option<bool>,
@@ -107,8 +107,8 @@ pub(crate) fn finalize_and_restore(
         sess.profile.discord_hook,
     );
 
-    if sess.throttled_steam {
-        let n = restore_steam_webhelpers(&snap_after);
-        glog!("Restored {n} steamwebhelper.exe process(es)");
+    let restored = throttler.restore_all();
+    if restored > 0 {
+        glog!("Restored {restored} throttled background process(es)");
     }
 }

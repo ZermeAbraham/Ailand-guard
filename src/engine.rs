@@ -17,10 +17,11 @@ use crate::process::{
     send_wm_close_to_pids, snapshot_processes, spawn_detached, trim_working_set, PidOpenResult,
     SyncHandle, WaitStatus,
 };
+use crate::rest::ShellRestController;
 use crate::restore::{finalize_and_restore, sleep_interruptible, ActiveSession};
 use crate::sessions::unix_now_secs;
 use crate::telemetry::TelemetryHook;
-use crate::throttle::throttle_steam_webhelpers;
+use crate::throttle::BackgroundThrottler;
 
 const IN_GAME_WAIT_MS: u32 = 3_000;
 const STUB_POLL_MS: u64 = 500;
@@ -46,6 +47,11 @@ pub fn run_watchdog(
     glog!("Sessions queue: {}", paths.sessions_queue.display());
 
     let mut telemetry = TelemetryHook::new(cfg.telemetry.clone(), cfg.suspend_rules.clone());
+    let mut shell_rest = ShellRestController::new(
+        cfg.efficiency.rest_windows_shell_when_smooth,
+        cfg.efficiency.rest_interval_secs,
+    );
+    let mut throttler = BackgroundThrottler::new(cfg.throttle.clone());
     let mut state = State::Idle;
     let mut last_smooth_running: Option<bool> = None;
     let mut pending_steam_shutdown: Option<Instant> = None;
@@ -79,6 +85,7 @@ pub fn run_watchdog(
                         pid: hit.pid,
                     }
                 } else {
+                    shell_rest.on_idle_tick(smooth_up);
                     if pending_steam_shutdown.is_some_and(|dl| Instant::now() >= dl) {
                         pending_steam_shutdown = None;
                         if let Some(ref steam_exe) = paths.steam_exe {
@@ -103,6 +110,7 @@ pub fn run_watchdog(
             }
 
             State::PreLaunch { exe_orig, exe_lower, pid } => {
+                shell_rest.reset();
                 let t0 = Instant::now();
                 let profile = cfg.profile_for(&exe_lower);
                 let started_unix = unix_now_secs();
@@ -133,13 +141,15 @@ pub fn run_watchdog(
                     }
                 }
 
-                let throttled_steam = if profile.throttle_steam_webhelper {
-                    let count = throttle_steam_webhelpers(&snap);
-                    glog!("Throttled {count} steamwebhelper.exe process(es)");
-                    count > 0
-                } else {
-                    false
-                };
+                let throttled_count = throttler.on_game_start(
+                    &snap,
+                    pid,
+                    &exe_lower,
+                    profile.throttle_steam_webhelper,
+                );
+                if throttled_count > 0 {
+                    glog!("Applied EcoQoS + IDLE to {throttled_count} background process(es)");
+                }
 
                 if profile.prelaunch_discord && !has_process(&snap, "discord.exe") {
                     if let Some(ref exe) = paths.discord_exe {
@@ -183,7 +193,6 @@ pub fn run_watchdog(
                     started_unix,
                     closed_smooth,
                     closed_ailand,
-                    throttled_steam,
                     epic_closed: false,
                     known_pids,
                 })
@@ -193,21 +202,21 @@ pub fn run_watchdog(
                 match SyncHandle::open_checked(sess.pid) {
                     PidOpenResult::Handle(h) => loop {
                         if stop.load(Ordering::Relaxed) {
-                            finalize_and_restore(&sess, &paths, &cfg, stop, stop_ev, &mut last_smooth_running, true);
+                            finalize_and_restore(&sess, &paths, &cfg, &mut throttler, stop, stop_ev, &mut last_smooth_running, true);
                             return;
                         }
                         match h.wait_with_stop(stop_ev, IN_GAME_WAIT_MS) {
                             WaitStatus::Stopped => {
-                                finalize_and_restore(&sess, &paths, &cfg, stop, stop_ev, &mut last_smooth_running, true);
+                                finalize_and_restore(&sess, &paths, &cfg, &mut throttler, stop, stop_ev, &mut last_smooth_running, true);
                                 return;
                             }
                             WaitStatus::Timeout => {
                                 let elapsed = sess.started_at.elapsed().as_secs();
+                                let snap = snapshot_processes();
                                 if !sess.epic_closed
                                     && sess.profile.close_epic_after_launch_secs > 0
                                     && elapsed >= sess.profile.close_epic_after_launch_secs
                                 {
-                                    let snap = snapshot_processes();
                                     let epic_pids =
                                         find_pids_by_name(&snap, "epicgameslauncher.exe");
                                     if !epic_pids.is_empty() {
@@ -216,6 +225,12 @@ pub fn run_watchdog(
                                     }
                                     sess.epic_closed = true;
                                 }
+                                throttler.on_ingame_tick(
+                                    &snap,
+                                    sess.pid,
+                                    &sess.exe_lower,
+                                    sess.profile.throttle_steam_webhelper,
+                                );
                                 if let Some(sug) = telemetry.on_ingame_tick(elapsed, &sess.exe_lower, sess.pid) {
                                     publish_ram_alert(
                                         &paths.state_json,
@@ -250,7 +265,7 @@ pub fn run_watchdog(
                     PidOpenResult::AccessDenied => {
                         loop {
                             if !sleep_interruptible(Duration::from_millis(IN_GAME_WAIT_MS as u64), stop, stop_ev) {
-                                finalize_and_restore(&sess, &paths, &cfg, stop, stop_ev, &mut last_smooth_running, true);
+                                finalize_and_restore(&sess, &paths, &cfg, &mut throttler, stop, stop_ev, &mut last_smooth_running, true);
                                 return;
                             }
                             let snap = snapshot_processes();
@@ -281,6 +296,12 @@ pub fn run_watchdog(
                                 }
                                 sess.epic_closed = true;
                             }
+                            throttler.on_ingame_tick(
+                                &snap,
+                                sess.pid,
+                                &sess.exe_lower,
+                                sess.profile.throttle_steam_webhelper,
+                            );
                             if let Some(sug) = telemetry.on_ingame_tick(elapsed, &sess.exe_lower, sess.pid) {
                                 publish_ram_alert(
                                     &paths.state_json,
@@ -307,7 +328,7 @@ pub fn run_watchdog(
                             }
                         } else {
                             if !sleep_interruptible(Duration::from_millis(IN_GAME_WAIT_MS as u64), stop, stop_ev) {
-                                finalize_and_restore(&sess, &paths, &cfg, stop, stop_ev, &mut last_smooth_running, true);
+                                finalize_and_restore(&sess, &paths, &cfg, &mut throttler, stop, stop_ev, &mut last_smooth_running, true);
                                 break;
                             }
                             State::InGame(sess)
@@ -321,7 +342,7 @@ pub fn run_watchdog(
                 let mut replacement = None;
                 while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
                     if !sleep_interruptible(Duration::from_millis(STUB_POLL_MS), stop, stop_ev) {
-                        finalize_and_restore(&sess, &paths, &cfg, stop, stop_ev, &mut last_smooth_running, true);
+                        finalize_and_restore(&sess, &paths, &cfg, &mut throttler, stop, stop_ev, &mut last_smooth_running, true);
                         return;
                     }
                     let snap = snapshot_processes();
@@ -351,6 +372,7 @@ pub fn run_watchdog(
                     sess.exe_lower = new_lower;
                     sess.exited_at = None;
                     sess.known_pids.insert(new_pid);
+                    throttler.ensure_game_unthrottled(sess.pid, &sess.exe_lower);
                     State::InGame(sess)
                 } else {
                     glog!("StubResolution -> CooldownAndRestore (timeout)");
@@ -359,7 +381,7 @@ pub fn run_watchdog(
             }
 
             State::CooldownAndRestore(sess) => {
-                finalize_and_restore(&sess, &paths, &cfg, stop, stop_ev, &mut last_smooth_running, false);
+                finalize_and_restore(&sess, &paths, &cfg, &mut throttler, stop, stop_ev, &mut last_smooth_running, false);
 
                 if sess.profile.close_steam_on_exit && paths.steam_exe.is_some() {
                     let delay = cfg.steam_shutdown_delay_secs;

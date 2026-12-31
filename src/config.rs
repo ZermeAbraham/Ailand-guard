@@ -99,6 +99,42 @@ impl Default for TelemetryConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EfficiencyConfig {
+    pub rest_windows_shell_when_smooth: bool,
+    pub rest_interval_secs: u64,
+}
+
+impl Default for EfficiencyConfig {
+    fn default() -> Self {
+        Self {
+            rest_windows_shell_when_smooth: true,
+            rest_interval_secs: 180,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThrottleConfig {
+    pub enabled: bool,
+    pub cpu_core_pct_threshold: u32,
+    pub sustained_ticks: u8,
+    pub background_exes: Vec<String>,
+    pub exempt_exes: Vec<String>,
+}
+
+impl Default for ThrottleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cpu_core_pct_threshold: 50,
+            sustained_ticks: 2,
+            background_exes: Vec::new(),
+            exempt_exes: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuardConfig {
     pub poll_interval_ms: u64,
     pub min_session_secs: u64,
@@ -111,6 +147,8 @@ pub struct GuardConfig {
     pub watched_exes: Vec<String>,
     pub games: HashMap<String, GameProfile>,
     pub telemetry: TelemetryConfig,
+    pub efficiency: EfficiencyConfig,
+    pub throttle: ThrottleConfig,
     pub suspend_rules: Vec<SuspendRule>,
 }
 
@@ -128,6 +166,8 @@ impl Default for GuardConfig {
             watched_exes: vec!["cs2.exe".to_string()],
             games: HashMap::new(),
             telemetry: TelemetryConfig::default(),
+            efficiency: EfficiencyConfig::default(),
+            throttle: ThrottleConfig::default(),
             suspend_rules: Vec::new(),
         }
     }
@@ -295,8 +335,8 @@ pub fn parse_profiles_toml(raw: &str) -> GuardConfig {
     let mut pending_game_overrides: Vec<(String, Vec<(String, String)>)> = Vec::new();
     let mut cur_game_idx: Option<usize> = None;
     let mut cur_rule_idx: Option<usize> = None;
-    let mut in_watched_array = false;
-    let mut watched_buf = String::new();
+    let mut array_target: Option<&'static str> = None;
+    let mut array_buf = String::new();
     let mut debounce_ms_explicit = false;
 
     for line in raw.lines() {
@@ -304,13 +344,19 @@ pub fn parse_profiles_toml(raw: &str) -> GuardConfig {
         if cleaned.is_empty() {
             continue;
         }
-        if in_watched_array {
-            watched_buf.push(' ');
-            watched_buf.push_str(cleaned);
+        if let Some(target) = array_target {
+            array_buf.push(' ');
+            array_buf.push_str(cleaned);
             if cleaned.contains(']') {
-                in_watched_array = false;
-                explicit_watched = Some(parse_toml_string_array(&watched_buf));
-                watched_buf.clear();
+                let parsed = parse_toml_string_array(&array_buf);
+                array_buf.clear();
+                array_target = None;
+                match target {
+                    "watched_exes" => explicit_watched = Some(parsed),
+                    "background_exes" => cfg.throttle.background_exes = parsed,
+                    "exempt_exes" => cfg.throttle.exempt_exes = parsed,
+                    _ => {}
+                }
             }
             continue;
         }
@@ -375,8 +421,8 @@ pub fn parse_profiles_toml(raw: &str) -> GuardConfig {
                 "steam_shutdown_delay_secs" => if let Some(n) = parse_toml_u64(val) { cfg.steam_shutdown_delay_secs = n; },
                 "watched_exes" => {
                     if val.starts_with('[') && !val.contains(']') {
-                        in_watched_array = true;
-                        watched_buf = val.to_string();
+                        array_target = Some("watched_exes");
+                        array_buf = val.to_string();
                     } else {
                         explicit_watched = Some(parse_toml_string_array(val));
                     }
@@ -401,6 +447,45 @@ pub fn parse_profiles_toml(raw: &str) -> GuardConfig {
                 "ram_threshold_pct" => if let Some(n) = parse_toml_u64(val) {
                     cfg.telemetry.ram_threshold_pct = (n.clamp(50, 99)) as u32;
                 },
+                _ => {}
+            },
+            "efficiency" => match key {
+                "rest_windows_shell_when_smooth" => {
+                    if let Some(b) = parse_toml_bool(val) {
+                        cfg.efficiency.rest_windows_shell_when_smooth = b;
+                    }
+                }
+                "rest_interval_secs" => {
+                    if let Some(n) = parse_toml_u64(val) {
+                        cfg.efficiency.rest_interval_secs = n.max(30);
+                    }
+                }
+                _ => {}
+            },
+            "throttle" => match key {
+                "enabled" => if let Some(b) = parse_toml_bool(val) { cfg.throttle.enabled = b; },
+                "cpu_core_pct_threshold" => if let Some(n) = parse_toml_u64(val) {
+                    cfg.throttle.cpu_core_pct_threshold = n.clamp(10, 100) as u32;
+                },
+                "sustained_ticks" => if let Some(n) = parse_toml_u64(val) {
+                    cfg.throttle.sustained_ticks = n.clamp(1, 10) as u8;
+                },
+                "background_exes" => {
+                    if val.starts_with('[') && !val.contains(']') {
+                        array_target = Some("background_exes");
+                        array_buf = val.to_string();
+                    } else {
+                        cfg.throttle.background_exes = parse_toml_string_array(val);
+                    }
+                }
+                "exempt_exes" => {
+                    if val.starts_with('[') && !val.contains(']') {
+                        array_target = Some("exempt_exes");
+                        array_buf = val.to_string();
+                    } else {
+                        cfg.throttle.exempt_exes = parse_toml_string_array(val);
+                    }
+                }
                 _ => {}
             },
             _ => {}
@@ -455,6 +540,20 @@ prelaunch_discord = true
 enabled = false
 tick_secs = 8
 
+[efficiency]
+rest_windows_shell_when_smooth = false
+rest_interval_secs = 240
+
+[throttle]
+enabled = true
+cpu_core_pct_threshold = 65
+sustained_ticks = 3
+background_exes = [
+    "epicwebhelper.exe",
+    "onedrive.exe",
+]
+exempt_exes = ["customtool.exe"]
+
 [suspend_rules."wallpaper64.exe"]
 enabled = false
 action = "throttle"
@@ -485,6 +584,13 @@ relaunch_args = "-silent"
         assert_eq!(legacy.cooldown_debounce_ms, 2000);
 
         assert_eq!(cfg.telemetry.tick_secs, 8);
+        assert!(!cfg.efficiency.rest_windows_shell_when_smooth);
+        assert_eq!(cfg.efficiency.rest_interval_secs, 240);
+        assert!(cfg.throttle.enabled);
+        assert_eq!(cfg.throttle.cpu_core_pct_threshold, 65);
+        assert_eq!(cfg.throttle.sustained_ticks, 3);
+        assert_eq!(cfg.throttle.background_exes, vec!["epicwebhelper.exe", "onedrive.exe"]);
+        assert_eq!(cfg.throttle.exempt_exes, vec!["customtool.exe"]);
         assert_eq!(cfg.suspend_rules.len(), 1);
         assert_eq!(cfg.suspend_rules[0].action, SpikeAction::Throttle);
         assert_eq!(cfg.suspend_rules[0].ram_spike_mb, 600);

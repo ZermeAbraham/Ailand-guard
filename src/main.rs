@@ -7,6 +7,7 @@ mod ipc;
 mod log;
 mod paths;
 mod process;
+mod rest;
 mod restore;
 mod sessions;
 mod telemetry;

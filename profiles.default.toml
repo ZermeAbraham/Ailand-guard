@@ -60,6 +60,26 @@ close_steam_on_exit = false
 enabled = false
 tick_secs = 6
 
+# Eficiencia en reposo: cuando Smooth está activo, recorta esporádicamente SOLO
+# StartMenuExperienceHost.exe, SearchHost.exe y sus msedgewebview2.exe hijos bajo \Windows\SystemApps\.
+[efficiency]
+rest_windows_shell_when_smooth = true
+rest_interval_secs = 180
+
+# EcoQoS dinámico en segundo plano durante partidas (NUNCA toca dwm, audiodg, discord, obs64,
+# smooth, ailand, Steam ni el juego activo; NUNCA llama EmptyWorkingSet en procesos de fondo).
+[throttle]
+enabled = true
+cpu_core_pct_threshold = 50
+sustained_ticks = 2
+background_exes = [
+    # "epicwebhelper.exe",
+    # "onedrive.exe",
+]
+exempt_exes = [
+    # "mi_app_exenta.exe",
+]
+
 # Reglas preparadas para futuro (acción: "prompt_ailand" | "wm_close" | "throttle").
 # Todas vienen desactivadas en v1 para no cerrar navegadores ni fondos sin confirmación.
 # [suspend_rules."wallpaper64.exe"]
