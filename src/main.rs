@@ -2,16 +2,20 @@
 
 mod config;
 mod engine;
+mod game_detect;
 mod helpers;
 mod ipc;
 mod log;
 mod paths;
+mod power_save;
 mod process;
 mod rest;
 mod restore;
 mod sessions;
+mod smooth_ctl;
 mod telemetry;
 mod throttle;
+mod window_hygiene;
 
 use std::env;
 use std::fs;

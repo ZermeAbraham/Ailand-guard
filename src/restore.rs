@@ -11,8 +11,10 @@ use crate::config::{GameProfile, GuardConfig};
 use crate::glog;
 use crate::ipc::{publish_event, IpcEvent};
 use crate::paths::ResolvedPaths;
-use crate::process::{has_process, snapshot_processes, spawn_detached};
+use crate::power_save::PowerSaveController;
+use crate::process::spawn_detached;
 use crate::sessions::{append_session_ndjson, unix_now_secs, SessionRecord};
+use crate::smooth_ctl::{relaunch_smooth_after_game, SmoothSessionState};
 use crate::throttle::BackgroundThrottler;
 
 pub(crate) struct ActiveSession {
@@ -23,7 +25,7 @@ pub(crate) struct ActiveSession {
     pub started_at: Instant,
     pub exited_at: Option<Instant>,
     pub started_unix: u64,
-    pub closed_smooth: bool,
+    pub smooth_state: SmoothSessionState,
     pub closed_ailand: bool,
     pub epic_closed: bool,
     pub known_pids: HashSet<u32>,
@@ -38,10 +40,12 @@ pub(crate) fn sleep_interruptible(total: Duration, stop: &AtomicBool, stop_ev: H
     res != WAIT_OBJECT_0 && !stop.load(Ordering::Relaxed)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_and_restore(
     sess: &ActiveSession,
     paths: &ResolvedPaths,
     cfg: &GuardConfig,
+    power_save: &mut PowerSaveController,
     throttler: &mut BackgroundThrottler,
     stop: &AtomicBool,
     stop_ev: HANDLE,
@@ -75,16 +79,15 @@ pub(crate) fn finalize_and_restore(
         let _ = sleep_interruptible(Duration::from_millis(cfg.cooldown_debounce_ms), stop, stop_ev);
     }
 
-    let snap_after = snapshot_processes();
-    let mut smooth_up_after = has_process(&snap_after, "smooth.exe");
-    if sess.closed_smooth && !smooth_up_after {
-        if let Some(ref exe) = paths.smooth_exe {
-            if spawn_detached(exe, &[]) {
-                smooth_up_after = true;
-                glog!("Relaunched smooth.exe");
-            }
-        }
+    let ps_restored = power_save.restore_all();
+    let th_restored = throttler.restore_all();
+    if ps_restored > 0 || th_restored > 0 {
+        glog!("Restored {ps_restored} power-saved and {th_restored} throttled background process(es)");
     }
+
+    let smooth_up_after =
+        relaunch_smooth_after_game(&sess.smooth_state, paths.smooth_exe.as_deref());
+
     if sess.closed_ailand {
         if let Some(ref exe) = paths.ailand_ui_exe {
             if spawn_detached(exe, &[]) {
@@ -92,6 +95,8 @@ pub(crate) fn finalize_and_restore(
                 if !is_shutdown {
                     let _ = sleep_interruptible(Duration::from_millis(450), stop, stop_ev);
                 }
+            } else {
+                glog!("ERROR: Failed to relaunch ailand.exe at {}", exe.display());
             }
         }
     }
@@ -106,9 +111,4 @@ pub(crate) fn finalize_and_restore(
         false,
         sess.profile.discord_hook,
     );
-
-    let restored = throttler.restore_all();
-    if restored > 0 {
-        glog!("Restored {restored} throttled background process(es)");
-    }
 }

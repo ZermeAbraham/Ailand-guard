@@ -1,9 +1,12 @@
-# ailand-guard — Configuración por defecto (profiles.toml)
+# ailand-guard — Configuración universal (profiles.toml)
 # Se copia automáticamente a %LOCALAPPDATA%\AilandGuard\profiles.toml en el primer arranque.
 # Si dejas los campos de [paths] vacíos, ailand-guard autodetecta las rutas desde el registro
 # de Windows y %LOCALAPPDATA%.
 
 [general]
+# Detección universal: optimiza TODOS los juegos (Steam, Epic, GOG, Xbox, Ubisoft, EA, Riot,
+# Battle.net, emuladores y fullscreen D3D/DX12/Vulkan). `watched_exes` solo agrega overrides.
+apply_to_all_games = true
 poll_interval_ms = 1500
 min_session_secs = 10
 stub_trigger_secs = 20
@@ -11,10 +14,19 @@ stub_window_secs = 15
 cooldown_debounce_ms = 500
 steam_shutdown_delay_secs = 8
 
-# Ejecutables vigilados además de las secciones [games."..."]
+# Overrides / ejecutables extra vigilados además de la detección universal
 watched_exes = [
     "cs2.exe",
-    # "notepad.exe",  # Descomenta para prueba segura
+]
+
+# Carpetas adicionales de juegos portables/indies (opcional)
+custom_game_dirs = [
+    # "D:\\Games",
+]
+
+# Ejecutables que nunca deben tratarse como juego (opcional)
+excluded_exes = [
+    # "benchmark.exe",
 ]
 
 [paths]
@@ -27,7 +39,10 @@ sessions_queue = ""
 [defaults]
 close_smooth = true
 close_playnite = true
-close_ailand_ui = true
+close_steam_window = true
+close_launcher_windows = true
+close_ailand_ui = false
+power_save_background = true
 throttle_steam_webhelper = true
 discord_hook = false
 prelaunch_discord = false
@@ -37,25 +52,16 @@ close_steam_on_exit = false
 [games."cs2.exe"]
 close_smooth = true
 close_playnite = true
+close_steam_window = true
+close_launcher_windows = true
 close_ailand_ui = false
+power_save_background = true
 throttle_steam_webhelper = true
 discord_hook = true
 prelaunch_discord = true
 close_epic_after_launch_secs = 0
 close_steam_on_exit = false
 
-# Prueba segura (descomenta para probar sin cerrar Smooth/Ailand/Playnite)
-# [games."notepad.exe"]
-# close_smooth = false
-# close_playnite = false
-# close_ailand_ui = false
-# throttle_steam_webhelper = false
-# discord_hook = false
-# close_epic_after_launch_secs = 0
-# close_steam_on_exit = false
-
-# Punto de extensión futuro: telemetría ligera RAM/VRAM y reglas de apps no indispensables.
-# Desactivado por defecto en v1 (0% CPU / 0 riesgo).
 [telemetry]
 enabled = false
 tick_secs = 6
@@ -67,7 +73,7 @@ rest_windows_shell_when_smooth = true
 rest_interval_secs = 180
 
 # EcoQoS dinámico en segundo plano durante partidas (NUNCA toca dwm, audiodg, discord, obs64,
-# smooth, ailand, Steam ni el juego activo; NUNCA llama EmptyWorkingSet en procesos de fondo).
+# smooth, ailand, Steam core, apps de audio/voz ni el juego activo).
 [throttle]
 enabled = true
 cpu_core_pct_threshold = 50
@@ -79,40 +85,3 @@ background_exes = [
 exempt_exes = [
     # "mi_app_exenta.exe",
 ]
-
-# Reglas preparadas para futuro (acción: "prompt_ailand" | "wm_close" | "throttle").
-# Todas vienen desactivadas en v1 para no cerrar navegadores ni fondos sin confirmación.
-# [suspend_rules."wallpaper64.exe"]
-# enabled = false
-# action = "prompt_ailand"
-# ram_spike_mb = 500
-# reopen_on_exit = true
-# relaunch_args = "-silent"
-#
-# [suspend_rules."ourwallpaper.exe"]
-# enabled = false
-# action = "prompt_ailand"
-# ram_spike_mb = 450
-# reopen_on_exit = true
-# relaunch_args = "--daemon"
-#
-# [suspend_rules."brave.exe"]
-# enabled = false
-# action = "prompt_ailand"
-# ram_spike_mb = 1800
-# reopen_on_exit = false
-# relaunch_args = ""
-#
-# [suspend_rules."chrome.exe"]
-# enabled = false
-# action = "prompt_ailand"
-# ram_spike_mb = 1800
-# reopen_on_exit = false
-# relaunch_args = ""
-#
-# [suspend_rules."msedge.exe"]
-# enabled = false
-# action = "prompt_ailand"
-# ram_spike_mb = 1500
-# reopen_on_exit = false
-# relaunch_args = ""

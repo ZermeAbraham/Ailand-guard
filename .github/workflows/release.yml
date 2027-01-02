@@ -1,0 +1,97 @@
+name: Release
+
+on:
+  push:
+    branches: [master, main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TARGET_DIR: target
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine release version
+        id: meta
+        shell: pwsh
+        run: |
+          $toml = Get-Content -Raw Cargo.toml
+          if ($toml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not read version from Cargo.toml"
+          }
+          $version = $Matches[1]
+          $tag = "v$version"
+          $exists = (git tag --list $tag).Trim().Length -gt 0
+          $isTagPush = "${{ github.ref }}" -like "refs/tags/v*"
+          $isDispatch = "${{ github.event_name }}" -eq "workflow_dispatch"
+          $shouldRelease = (-not $exists) -or $isTagPush -or $isDispatch
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "tag_exists=$exists" >> $env:GITHUB_OUTPUT
+          "should_release=$shouldRelease" >> $env:GITHUB_OUTPUT
+          Write-Host "Version=$version Tag=$tag Exists=$exists ShouldRelease=$shouldRelease"
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.meta.outputs.should_release == 'True'
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.meta.outputs.should_release == 'True'
+
+      - name: Run unit tests
+        if: steps.meta.outputs.should_release == 'True'
+        run: cargo test
+
+      - name: Run clippy
+        if: steps.meta.outputs.should_release == 'True'
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build release binary
+        if: steps.meta.outputs.should_release == 'True'
+        run: cargo build --release
+
+      - name: Generate SHA-256 (UTF-8 without BOM)
+        if: steps.meta.outputs.should_release == 'True'
+        shell: pwsh
+        run: |
+          $bin = "target/release/ailand-guard.exe"
+          $binName = "ailand-guard.exe"
+          $hash = (Get-FileHash -LiteralPath $bin -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaPath = "target/release/$binName.sha256"
+          [System.IO.File]::WriteAllText($shaPath, "$hash  $binName`n", [System.Text.UTF8Encoding]::new($false))
+          Write-Host "Generated $shaPath : $hash"
+
+      - name: Create and push git tag if missing
+        if: steps.meta.outputs.should_release == 'True' && steps.meta.outputs.tag_exists == 'False'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a $tag -m "Release $tag"
+          git push origin $tag
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.should_release == 'True'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $assets = @("target/release/ailand-guard.exe", "target/release/ailand-guard.exe.sha256")
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag @assets --title "ailand-guard $tag" --generate-notes
+          }
