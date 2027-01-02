@@ -37,6 +37,7 @@ const EXCLUDED_NON_GAMES: &[&str] = &[
     "floorp.exe",
     // Media players
     "vlc.exe", "mpv.exe", "spotify.exe", "applemusic.exe", "tidal.exe", "youtube music.exe",
+    "ytm-rs.exe", "youtube-music.exe", "youtubemusic.exe", "cider.exe", "pear-desktop.exe",
     "foobar2000.exe", "musicbee.exe", "potplayermini64.exe",
     // IDEs & terminals
     "code.exe", "cursor.exe", "devenv.exe", "rider64.exe", "idea64.exe", "windowsterminal.exe",
@@ -341,6 +342,11 @@ mod tests {
         for (exe, path) in [
             ("chrome.exe", r"C:\Program Files\Google\Chrome\chrome.exe"),
             ("vlc.exe", r"C:\Program Files\VideoLAN\VLC\vlc.exe"),
+            ("ytm-rs.exe", r"C:\Users\u\AppData\Local\Programs\ytm-rs\ytm-rs.exe"),
+            ("youtube-music.exe", r"C:\Apps\youtube-music.exe"),
+            ("youtubemusic.exe", r"C:\Apps\youtubemusic.exe"),
+            ("cider.exe", r"C:\Apps\Cider\cider.exe"),
+            ("pear-desktop.exe", r"C:\Apps\pear-desktop.exe"),
             ("code.exe", r"C:\VSCode\code.exe"),
             ("discord.exe", r"C:\Discord\discord.exe"),
             ("steam.exe", r"C:\Steam\steam.exe"),

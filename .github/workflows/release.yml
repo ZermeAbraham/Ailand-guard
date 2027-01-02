@@ -30,7 +30,8 @@ jobs:
           }
           $version = $Matches[1]
           $tag = "v$version"
-          $exists = (git tag --list $tag).Trim().Length -gt 0
+          $tagList = (git tag --list $tag | Out-String).Trim()
+          $exists = $tagList.Length -gt 0
           $isTagPush = "${{ github.ref }}" -like "refs/tags/v*"
           $isDispatch = "${{ github.event_name }}" -eq "workflow_dispatch"
           $shouldRelease = (-not $exists) -or $isTagPush -or $isDispatch

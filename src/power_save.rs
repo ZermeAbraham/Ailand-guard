@@ -58,6 +58,10 @@ const INVIOLABLE_WHITELIST: &[&str] = &[
     "spotify.exe",
     "applemusic.exe",
     "tidal.exe",
+    "ytm-rs.exe",
+    "youtube-music.exe",
+    "youtubemusic.exe",
+    "cider.exe",
     "foobar2000.exe",
     "musicbee.exe",
     // Streaming / overlays
